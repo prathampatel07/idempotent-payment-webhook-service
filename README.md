@@ -2,8 +2,8 @@
 
 FinTech webhook service foundation for a micro-lending startup serving small shop owners in India. Designed to verify payment-gateway signatures and process webhook events exactly once under retries and out-of-order delivery.
 
-> **Current status:** Day 1 of 5 complete — Project Foundation, Database Architecture, Reversible Migrations, Environment Configuration, India Locale Utilities, and Database/Config Tests.
-> HMAC verification, webhook ingestion endpoints, and event processing are intentionally deferred to Days 2–5.
+> **Current status:** Day 2 of 5 complete — Secure Webhook Ingestion & Constant-Time HMAC-SHA256 Verification (`POST /api/v1/webhooks/payments`).
+> Idempotency ledger deduplication, payment state transitions, out-of-order reconciliation, and retry workers are intentionally deferred to Days 3–5.
 
 ## Stack
 
@@ -23,30 +23,42 @@ FinTech webhook service foundation for a micro-lending startup serving small sho
 │   └── versions/
 │       └── 0001_initial_webhook_schema.py
 ├── app/
+│   ├── api/
+│   │   ├── errors.py        # Uniform ErrorResponse envelope & handlers
+│   │   └── v1/
+│   │       └── webhooks.py  # POST /api/v1/webhooks/payments ingestion route
 │   ├── core/
 │   │   ├── config.py        # Safe env-based settings & validation
-│   │   └── locale.py        # IST timezone, DD/MM/YYYY, exact paise/INR formatting
-│   └── db/
-│       ├── base.py          # DeclarativeBase + deterministic naming convention
-│       ├── models.py        # payment_records, webhook_events, idempotency_ledger
-│       ├── session.py       # Engine factory & transaction boundary helpers
-│       └── types.py         # UTCDateTime strict timezone-aware column type
+│   │   ├── locale.py        # IST timezone, DD/MM/YYYY, exact paise/INR formatting
+│   │   └── security.py      # Constant-time HMAC-SHA256 verification & redaction
+│   ├── db/
+│   │   ├── base.py          # DeclarativeBase + deterministic naming convention
+│   │   ├── models.py        # payment_records, webhook_events, idempotency_ledger
+│   │   ├── repositories.py  # Transactional WebhookEvent persistence helpers
+│   │   ├── session.py       # Engine factory & transaction boundary helpers
+│   │   └── types.py         # UTCDateTime strict timezone-aware column type
+│   ├── schemas/
+│   │   └── webhook.py       # Provider-independent webhook & error schemas
+│   └── main.py              # FastAPI app factory & OpenAPI integration
 ├── tests/
 │   ├── conftest.py
 │   ├── test_config.py
 │   ├── test_database_and_migrations.py
 │   ├── test_locale.py
-│   └── test_schema_constraints.py
+│   ├── test_schema_constraints.py
+│   ├── test_security_hmac.py
+│   └── test_webhook_api.py
 ├── .env.example
 ├── alembic.ini
 ├── pyproject.toml
-└── DAY_1_COMPLETION_REPORT.md
+├── DAY_1_COMPLETION_REPORT.md
+└── DAY_2_COMPLETION_REPORT.md
 ```
 
-## Quick Start (Day 1)
+## Quick Start (Day 2)
 
 ```powershell
-# 1. Copy example env file (never commit .env)
+# 1. Copy example env file and set a real random WEBHOOK_SIGNING_SECRET (never commit .env)
 Copy-Item .env.example .env
 
 # 2. Apply database migrations
@@ -58,7 +70,16 @@ Copy-Item .env.example .env
 
 # 4. Run test suite
 .\.venv\Scripts\python.exe -m pytest
+
+# 5. Start API locally (Swagger UI available at /docs in development)
+.\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
+
+## Webhook Signature Contract (Day 2)
+
+- **Endpoint:** `POST /api/v1/webhooks/payments`
+- **Header:** `X-Webhook-Signature: sha256=<64-char hex HMAC-SHA256 digest>`
+- **Verification:** Computed over the exact raw HTTP request body bytes using `WEBHOOK_SIGNING_SECRET` and verified with `hmac.compare_digest()` before JSON parsing or database writes.
 
 ## India Locale & Monetary Conventions
 

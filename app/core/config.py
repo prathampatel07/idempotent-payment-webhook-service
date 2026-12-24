@@ -33,6 +33,11 @@ _PLACEHOLDER_SECRET_MARKERS = (
     "replace_with",
     "your-secret",
     "your_secret",
+    "dev-only",
+    "dev_only",
+    "insecure",
+    "dummy",
+    "sample",
     "example",
     "placeholder",
     "default",
@@ -80,6 +85,7 @@ class Settings(BaseSettings):
 
     # Webhook security (no hardcoded secrets; enforced on startup in staging/production)
     WEBHOOK_SIGNING_SECRET: SecretStr | None = None
+    WEBHOOK_MAX_BODY_BYTES: int = Field(default=1_048_576, ge=1024, le=10_485_760)
 
     # Processing & idempotency parameters
     WEBHOOK_MAX_RETRIES: int = Field(default=5, ge=1, le=20)

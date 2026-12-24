@@ -85,11 +85,20 @@ def test_deployed_env_rejects_sqlite(env_name: str) -> None:
         "changeme-1234567890-abcdef",
         "replace-with-a-real-32-character-key-now",
         "my-super-secret-value-1234567890-abcdef",
+        "dev-only-example-placeholder-replace-with-random-secret",
+        "dummy-signing-key-12345678901234567890",
     ],
 )
 def test_weak_or_placeholder_secrets_rejected(bad_secret: str) -> None:
     with pytest.raises(ValidationError):
         Settings(_env_file=None, APP_ENV="development", WEBHOOK_SIGNING_SECRET=bad_secret)
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            DATABASE_URL="postgresql+psycopg://app:pass@db.internal:5432/webhooks",
+            WEBHOOK_SIGNING_SECRET=bad_secret,
+        )
 
 
 def test_production_rejects_secret_shorter_than_32_chars() -> None:
@@ -129,6 +138,7 @@ def test_invalid_database_urls_rejected(bad_url: str) -> None:
         {"WEBHOOK_LOCK_TIMEOUT_SECONDS": 2},
         {"IDEMPOTENCY_RETENTION_DAYS": 0},
         {"DB_POOL_SIZE": 0},
+        {"WEBHOOK_MAX_BODY_BYTES": 512},
         {"APP_NAME": "   "},
     ],
 )
