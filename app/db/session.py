@@ -71,6 +71,10 @@ def create_db_engine(settings: Settings | None = None, *, database_url: str | No
             finally:
                 cursor.close()
 
+        if not _is_in_memory_sqlite(target_url):
+            with engine.begin() as conn:
+                conn.exec_driver_sql("PRAGMA journal_mode=WAL;")
+
     return engine
 
 

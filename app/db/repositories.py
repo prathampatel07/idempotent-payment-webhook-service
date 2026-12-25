@@ -1,4 +1,4 @@
-"""Database persistence helpers for authenticated webhook events."""
+"""Database persistence helpers for atomic webhook event and idempotency ledger writes."""
 
 from __future__ import annotations
 
@@ -7,79 +7,96 @@ import logging
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.locale import utc_now
-from app.db.models import WebhookEvent, WebhookEventStatus
+from app.db.models import IdempotencyLedger, WebhookEvent
 from app.db.session import session_scope
-from app.schemas.webhook import PaymentWebhookPayload
 
 logger = logging.getLogger(__name__)
 
+_DUPLICATE_CONSTRAINT_MARKERS = (
+    "uq_webhook_events_provider_event_id",
+    "uq_idempotency_ledger_key",
+    "uq_idempotency_ledger_webhook_event_id",
+    "webhook_events.provider, webhook_events.provider_event_id",
+    "idempotency_ledger.idempotency_key",
+    "idempotency_ledger.webhook_event_id",
+)
+
 
 class DuplicateWebhookEventError(Exception):
-    """Raised when ``(provider, provider_event_id)`` violates DB uniqueness."""
+    """Raised when a DB uniqueness constraint signals an existing event or ledger key."""
 
 
 class DatabasePersistenceError(Exception):
-    """Raised when persisting a webhook event fails due to database errors."""
+    """Raised when persisting or reading webhook/idempotency records fails."""
 
 
-def _is_duplicate_provider_event_error(exc: IntegrityError) -> bool:
+def _is_duplicate_constraint_error(exc: IntegrityError) -> bool:
     detail = str(exc.orig) if exc.orig is not None else str(exc)
-    return (
-        "uq_webhook_events_provider_event_id" in detail
-        or "webhook_events.provider, webhook_events.provider_event_id" in detail
-    )
+    return any(marker in detail for marker in _DUPLICATE_CONSTRAINT_MARKERS)
 
 
-def create_authenticated_webhook_event(
+def create_webhook_event_with_ledger(
     session_factory: sessionmaker[Session],
     *,
-    payload: PaymentWebhookPayload,
-    raw_body_text: str,
-    payload_hash: str,
-    redacted_signature: str | None,
-    max_attempts: int,
-) -> WebhookEvent:
-    """Persist a verified webhook event in a single transactional unit of work."""
-    now = utc_now()
-    event_record = WebhookEvent(
-        provider=payload.provider,
-        provider_event_id=payload.event_id,
-        provider_payment_id=payload.payment_id,
-        payment_record_id=None,
-        event_type=payload.event_type,
-        payload_hash=payload_hash,
-        raw_payload=raw_body_text,
-        signature_header=redacted_signature,
-        signature_verified=True,
-        amount_minor=payload.amount_minor,
-        currency=payload.currency,
-        status=WebhookEventStatus.RECEIVED.value,
-        processing_attempts=0,
-        max_attempts=max_attempts,
-        duplicate_count=0,
-        provider_event_at=payload.occurred_at,
-        provider_event_sequence=payload.event_sequence,
-        received_at=now,
-    )
+    event_record: WebhookEvent,
+    ledger_record: IdempotencyLedger,
+) -> tuple[WebhookEvent, IdempotencyLedger]:
+    """Atomically insert ``WebhookEvent`` and ``IdempotencyLedger`` in one transaction.
 
+    Executes inserts directly without a pre-insert SELECT so SQLite avoids
+    SHARED->RESERVED lock-upgrade deadlocks and PostgreSQL enforces uniqueness
+    atomically via unique index locks. Any failure rolls back both records.
+    """
     try:
         with session_scope(session_factory) as session:
             session.add(event_record)
             session.flush()
-        return event_record
+            session.add(ledger_record)
+            session.flush()
+        return event_record, ledger_record
     except IntegrityError as exc:
-        if _is_duplicate_provider_event_error(exc):
-            logger.warning(
-                "Duplicate webhook event rejected by DB constraint provider=%s event_id=%s",
-                payload.provider,
-                payload.event_id,
-            )
+        if _is_duplicate_constraint_error(exc):
             raise DuplicateWebhookEventError(
-                "A webhook event with this provider and event_id has already been recorded."
+                "A webhook event or idempotency entry with this identity already exists."
             ) from exc
         logger.error("Database integrity error while persisting webhook event: %s", type(exc).__name__)
         raise DatabasePersistenceError("Unable to persist webhook event.") from exc
     except SQLAlchemyError as exc:
         logger.error("Database persistence error while saving webhook event: %s", type(exc).__name__)
+        raise DatabasePersistenceError("Unable to persist webhook event.") from exc
+
+
+def get_idempotency_ledger_by_key(
+    session_factory: sessionmaker[Session],
+    idempotency_key: str,
+) -> IdempotencyLedger | None:
+    """Fetch an existing idempotency ledger entry by its canonical key."""
+    try:
+        with session_scope(session_factory) as session:
+            return (
+                session.query(IdempotencyLedger)
+                .filter_by(idempotency_key=idempotency_key)
+                .one_or_none()
+            )
+    except SQLAlchemyError as exc:
+        logger.error("Database error while reading idempotency ledger: %s", type(exc).__name__)
+        raise DatabasePersistenceError("Unable to persist webhook event.") from exc
+
+
+def get_webhook_event_by_provider_event_id(
+    session_factory: sessionmaker[Session],
+    *,
+    provider: str,
+    provider_event_id: str,
+) -> WebhookEvent | None:
+    """Fetch an existing webhook event by ``(provider, provider_event_id)``."""
+    try:
+        with session_scope(session_factory) as session:
+            return (
+                session.query(WebhookEvent)
+                .filter_by(provider=provider, provider_event_id=provider_event_id)
+                .one_or_none()
+            )
+    except SQLAlchemyError as exc:
+        logger.error("Database error while reading webhook event: %s", type(exc).__name__)
         raise DatabasePersistenceError("Unable to persist webhook event.") from exc

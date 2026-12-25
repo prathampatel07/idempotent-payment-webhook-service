@@ -177,6 +177,7 @@ def test_offline_postgresql_sql_generation(capsys: pytest.CaptureFixture[str]) -
     assert "CREATE TABLE payment_records" in ddl
     assert "CREATE TABLE webhook_events" in ddl
     assert "CREATE TABLE idempotency_ledger" in ddl
+    assert "ADD COLUMN response_body TEXT" in ddl
     assert "TIMESTAMP WITH TIME ZONE" in ddl
     assert "uq_webhook_events_provider_event_id" in ddl
     assert "uq_idempotency_ledger_key" in ddl

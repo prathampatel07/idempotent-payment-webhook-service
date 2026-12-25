@@ -285,20 +285,22 @@ def test_invalid_payload_structure_or_fields_rejected(
     assert _count_webhook_events(session_factory) == 0
 
 
-def test_duplicate_provider_event_returns_safe_conflict(
+def test_duplicate_provider_event_replays_original_response(
     api_client: TestClient,
     session_factory: sessionmaker[Any],
 ) -> None:
-    raw_bytes = json.dumps(_sample_payload_dict(event_id="evt_dup_day2")).encode("utf-8")
+    raw_bytes = json.dumps(_sample_payload_dict(event_id="evt_dup_day3")).encode("utf-8")
     signature = build_webhook_signature(raw_bytes, TEST_WEBHOOK_SECRET)
     headers = {"Content-Type": "application/json", SIGNATURE_HEADER_NAME: signature}
 
     first = api_client.post(ENDPOINT, content=raw_bytes, headers=headers)
     assert first.status_code == 202
+    assert first.headers["X-Idempotency-Replayed"] == "false"
 
     second = api_client.post(ENDPOINT, content=raw_bytes, headers=headers)
-    assert second.status_code == 409
-    assert second.json()["error"]["code"] == "duplicate_webhook_event"
+    assert second.status_code == 202
+    assert second.headers["X-Idempotency-Replayed"] == "true"
+    assert second.json() == first.json()
     assert _count_webhook_events(session_factory) == 1
 
 

@@ -1,4 +1,4 @@
-"""Secure webhook ingestion routes (Day 2: HMAC verification & event persistence)."""
+"""Secure webhook ingestion routes (Day 3: HMAC verification + idempotent persistence)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 import logging
 from dataclasses import dataclass
 
-from fastapi import APIRouter, Depends, Header, Request, status
+from fastapi import APIRouter, Depends, Header, Request, Response, status
 from pydantic import ValidationError
 
 from app.api.errors import WebhookAPIError, sanitize_validation_errors
@@ -16,12 +16,16 @@ from app.core.security import (
     compute_payload_sha256_hex,
     verify_hmac_signature,
 )
-from app.db.repositories import (
-    DatabasePersistenceError,
-    DuplicateWebhookEventError,
-    create_authenticated_webhook_event,
+from app.db.repositories import DatabasePersistenceError
+from app.schemas.webhook import (
+    ErrorResponse,
+    PaymentWebhookPayload,
+    WebhookIngestResponse,
 )
-from app.schemas.webhook import ErrorResponse, PaymentWebhookPayload, WebhookEventSummary, WebhookIngestResponse
+from app.services.idempotency import (
+    IdempotencyConflictError,
+    ingest_webhook_idempotently,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -136,13 +140,21 @@ def _parse_and_validate_payload(raw_body: bytes) -> tuple[str, PaymentWebhookPay
     "/payments",
     status_code=status.HTTP_202_ACCEPTED,
     response_model=WebhookIngestResponse,
-    summary="Ingest authenticated payment webhook event",
+    summary="Ingest authenticated payment webhook event idempotently",
     description=(
-        "Verifies the `X-Webhook-Signature` header (`sha256=<64-char hex digest>`) "
-        "against the exact raw HTTP request body bytes in constant time using "
-        "`hmac.compare_digest()` before JSON parsing or database persistence. "
-        "Authenticated, valid payloads are recorded in `webhook_events` with status "
-        "`received` for downstream processing."
+        "Verifies `X-Webhook-Signature` (`sha256=<64-char hex digest>`) against the "
+        "exact raw HTTP request body bytes in constant time before JSON parsing or "
+        "database writes.\n\n"
+        "- **First delivery:** Atomically creates a `webhook_events` record and a "
+        "linked `idempotency_ledger` entry keyed by `<provider>:<event_id>` and "
+        "returns `202 Accepted` (`X-Idempotency-Replayed: false`).\n"
+        "- **Identical duplicate delivery:** Detects the existing ledger record via "
+        "database uniqueness constraints, verifies the raw SHA-256 hash matches, and "
+        "replays the stored `202 Accepted` response (`X-Idempotency-Replayed: true`) "
+        "without creating duplicate records or re-processing.\n"
+        "- **Payload mismatch:** If the same `(provider, event_id)` arrives with a "
+        "different raw payload hash, rejects with `409 Conflict` "
+        "(`idempotency_payload_mismatch`) while preserving the original records."
     ),
     openapi_extra={
         "requestBody": {
@@ -158,7 +170,16 @@ def _parse_and_validate_payload(raw_body: bytes) -> tuple[str, PaymentWebhookPay
     responses={
         status.HTTP_202_ACCEPTED: {
             "model": WebhookIngestResponse,
-            "description": "Webhook signature verified, payload validated, and event persisted.",
+            "description": (
+                "Webhook authenticated and recorded (or identical duplicate replayed "
+                "with `X-Idempotency-Replayed: true`)."
+            ),
+            "headers": {
+                "X-Idempotency-Replayed": {
+                    "description": "`true` when replaying a previously accepted identical delivery; `false` otherwise.",
+                    "schema": {"type": "string", "enum": ["true", "false"]},
+                }
+            },
         },
         status.HTTP_400_BAD_REQUEST: {
             "model": ErrorResponse,
@@ -170,7 +191,10 @@ def _parse_and_validate_payload(raw_body: bytes) -> tuple[str, PaymentWebhookPay
         },
         status.HTTP_409_CONFLICT: {
             "model": ErrorResponse,
-            "description": "Event with the same (provider, provider_event_id) already exists.",
+            "description": (
+                "Idempotency conflict — e.g. `idempotency_payload_mismatch` when the same "
+                "`(provider, event_id)` arrives with a modified payload."
+            ),
         },
         status.HTTP_413_REQUEST_ENTITY_TOO_LARGE: {
             "model": ErrorResponse,
@@ -197,27 +221,28 @@ def _parse_and_validate_payload(raw_body: bytes) -> tuple[str, PaymentWebhookPay
 async def ingest_payment_webhook(
     request: Request,
     verified: VerifiedWebhookRequest = Depends(verify_webhook_request),
-) -> WebhookIngestResponse:
-    """Authenticate, validate, and persist a provider-independent payment webhook event."""
+) -> Response:
+    """Authenticate, validate, and idempotently persist or replay a webhook event."""
     _validate_json_content_type(request.headers.get("content-type"))
     raw_text, payload = _parse_and_validate_payload(verified.raw_body)
     payload_hash = compute_payload_sha256_hex(verified.raw_body)
     settings: Settings = request.app.state.settings
 
     try:
-        saved_event = create_authenticated_webhook_event(
+        result = ingest_webhook_idempotently(
             request.app.state.session_factory,
             payload=payload,
             raw_body_text=raw_text,
             payload_hash=payload_hash,
             redacted_signature=verified.redacted_signature,
             max_attempts=settings.WEBHOOK_MAX_RETRIES,
+            retention_days=settings.IDEMPOTENCY_RETENTION_DAYS,
         )
-    except DuplicateWebhookEventError as exc:
+    except IdempotencyConflictError as exc:
         raise WebhookAPIError(
             status_code=status.HTTP_409_CONFLICT,
-            code="duplicate_webhook_event",
-            message=str(exc),
+            code=exc.code,
+            message=exc.message,
         ) from exc
     except DatabasePersistenceError as exc:
         raise WebhookAPIError(
@@ -227,9 +252,15 @@ async def ingest_payment_webhook(
         ) from exc
 
     logger.info(
-        "Authenticated webhook event persisted id=%s provider=%s event_type=%s",
-        saved_event.id,
-        saved_event.provider,
-        saved_event.event_type,
+        "Webhook ingestion outcome=%s id=%s provider=%s event_type=%s",
+        result.outcome.value,
+        result.event_id,
+        payload.provider,
+        payload.event_type,
     )
-    return WebhookIngestResponse(event=WebhookEventSummary.from_model(saved_event))
+    return Response(
+        content=result.response_body,
+        status_code=result.status_code,
+        media_type="application/json",
+        headers={"X-Idempotency-Replayed": "true" if result.is_duplicate else "false"},
+    )
