@@ -56,6 +56,11 @@ def format_datetime_ist(dt: datetime) -> str:
     return to_ist(dt).strftime(INDIAN_DATETIME_FORMAT)
 
 
+def format_optional_datetime_ist(dt: datetime | None) -> str | None:
+    """Format an optional timezone-aware datetime in IST, preserving ``None``."""
+    return format_datetime_ist(dt) if dt is not None else None
+
+
 def _to_exact_decimal(value: Decimal | int | str) -> Decimal:
     """Convert an exact numeric input to ``Decimal``, rejecting floats and bools."""
     if isinstance(value, bool) or isinstance(value, float):
@@ -204,3 +209,10 @@ def format_inr_amount(
         include_paise=include_paise,
         use_symbol=use_symbol,
     )
+
+
+def format_currency_minor(amount_minor: int, currency: str) -> str:
+    """Format minor units using INR lakh/crore grouping or standard ISO currency display."""
+    if currency == DEFAULT_CURRENCY:
+        return format_inr(amount_minor)
+    return f"{currency} {from_minor_units(amount_minor)}"

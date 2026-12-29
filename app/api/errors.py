@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.core.security import SignatureVerificationError, WebhookConfigurationError
+from app.db.repositories import DatabasePersistenceError
 from app.schemas.webhook import ErrorDetail, ErrorResponse
 
 logger = logging.getLogger(__name__)
@@ -27,12 +28,14 @@ class WebhookAPIError(Exception):
         code: str,
         message: str,
         details: list[dict[str, Any]] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
         self.details = details
+        self.headers = headers
 
 
 def sanitize_validation_errors(exc: ValidationError | RequestValidationError) -> list[dict[str, Any]]:
@@ -56,12 +59,13 @@ def build_error_json_response(
     code: str,
     message: str,
     details: list[dict[str, Any]] | None = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     """Serialize an ``ErrorResponse`` into a FastAPI ``JSONResponse``."""
     payload = ErrorResponse(
         error=ErrorDetail(code=code, message=message, details=details)
     )
-    return JSONResponse(status_code=status_code, content=payload.model_dump())
+    return JSONResponse(status_code=status_code, content=payload.model_dump(), headers=headers)
 
 
 def register_exception_handlers(app: FastAPI) -> None:
@@ -74,6 +78,28 @@ def register_exception_handlers(app: FastAPI) -> None:
             code=exc.code,
             message=exc.message,
             details=exc.details,
+            headers=exc.headers,
+        )
+
+    @app.exception_handler(DatabasePersistenceError)
+    async def _handle_database_error(
+        _request: Request, exc: DatabasePersistenceError
+    ) -> JSONResponse:
+        return build_error_json_response(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            code="database_persistence_error",
+            message=str(exc) or "Database operation temporarily unavailable.",
+        )
+
+    @app.exception_handler(ValidationError)
+    async def _handle_pydantic_validation(
+        _request: Request, exc: ValidationError
+    ) -> JSONResponse:
+        return build_error_json_response(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            code="validation_error",
+            message="Request validation failed.",
+            details=sanitize_validation_errors(exc),
         )
 
     @app.exception_handler(SignatureVerificationError)

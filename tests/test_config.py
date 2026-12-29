@@ -150,3 +150,40 @@ def test_invalid_locale_and_numeric_settings_rejected(overrides: dict[str, objec
 def test_redacted_url_handles_url_without_password() -> None:
     cfg = Settings(_env_file=None, APP_ENV="testing", DATABASE_URL="sqlite:///:memory:")
     assert cfg.redacted_database_url == "sqlite:///:memory:"
+
+
+def test_api_keys_validation_rejects_placeholders_short_keys_and_duplicates() -> None:
+    with pytest.raises(ValidationError, match="weak or placeholder"):
+        Settings(
+            _env_file=None,
+            APP_ENV="development",
+            API_ACCESS_KEY="dev-only-example-placeholder-replace-with-api-access-key",
+        )
+
+    with pytest.raises(ValidationError, match="at least 32 characters"):
+        Settings(
+            _env_file=None,
+            APP_ENV="production",
+            DATABASE_URL="postgresql+psycopg://app:pass@db.internal:5432/webhooks",
+            WEBHOOK_SIGNING_SECRET=STRONG_SECRET,
+            API_ACCESS_KEY="short-random-prod-key",
+        )
+
+    with pytest.raises(ValidationError, match="must be distinct"):
+        Settings(
+            _env_file=None,
+            APP_ENV="testing",
+            API_ACCESS_KEY=STRONG_SECRET,
+            API_WEBHOOK_READONLY_KEY=STRONG_SECRET,
+        )
+
+    cfg = Settings(
+        _env_file=None,
+        APP_ENV="production",
+        DATABASE_URL="postgresql+psycopg://app:pass@db.internal:5432/webhooks",
+        WEBHOOK_SIGNING_SECRET=STRONG_SECRET,
+        API_ACCESS_KEY="a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6",
+        API_WEBHOOK_READONLY_KEY="q1W2e3R4t5Y6u7I8o9P0a1S2d3F4g5H6",
+    )
+    assert "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6" not in repr(cfg)
+    assert "q1W2e3R4t5Y6u7I8o9P0a1S2d3F4g5H6" not in repr(cfg)

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import logging
+from typing import Any
 
+from sqlalchemy import Select, func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session, selectinload, sessionmaker
 
-from app.db.models import IdempotencyLedger, WebhookEvent
+from app.db.models import IdempotencyLedger, PaymentRecord, WebhookEvent
 from app.db.session import session_scope
+from app.schemas.api import PaymentFilterParams, WebhookEventFilterParams
 
 logger = logging.getLogger(__name__)
 
@@ -100,3 +103,148 @@ def get_webhook_event_by_provider_event_id(
     except SQLAlchemyError as exc:
         logger.error("Database error while reading webhook event: %s", type(exc).__name__)
         raise DatabasePersistenceError("Unable to persist webhook event.") from exc
+
+
+def _apply_payment_filters(
+    stmt: Select[Any],
+    filters: PaymentFilterParams,
+) -> Select[Any]:
+    if filters.provider is not None:
+        stmt = stmt.where(PaymentRecord.provider == filters.provider)
+    if filters.status is not None:
+        stmt = stmt.where(PaymentRecord.current_status == filters.status.value)
+    if filters.loan_reference is not None:
+        stmt = stmt.where(PaymentRecord.loan_reference == filters.loan_reference)
+    if filters.merchant_reference is not None:
+        stmt = stmt.where(PaymentRecord.merchant_reference == filters.merchant_reference)
+    if filters.provider_payment_id is not None:
+        stmt = stmt.where(PaymentRecord.provider_payment_id == filters.provider_payment_id)
+    if filters.currency is not None:
+        stmt = stmt.where(PaymentRecord.currency == filters.currency)
+    if filters.created_from is not None:
+        stmt = stmt.where(PaymentRecord.created_at >= filters.created_from)
+    if filters.created_to is not None:
+        stmt = stmt.where(PaymentRecord.created_at <= filters.created_to)
+    return stmt
+
+
+def _apply_webhook_event_filters(
+    stmt: Select[Any],
+    filters: WebhookEventFilterParams,
+) -> Select[Any]:
+    if filters.provider is not None:
+        stmt = stmt.where(WebhookEvent.provider == filters.provider)
+    if filters.status is not None:
+        stmt = stmt.where(WebhookEvent.status == filters.status.value)
+    if filters.event_type is not None:
+        stmt = stmt.where(WebhookEvent.event_type == filters.event_type)
+    if filters.provider_payment_id is not None:
+        stmt = stmt.where(WebhookEvent.provider_payment_id == filters.provider_payment_id)
+    if filters.payment_record_id is not None:
+        stmt = stmt.where(WebhookEvent.payment_record_id == str(filters.payment_record_id))
+    if filters.signature_verified is not None:
+        stmt = stmt.where(WebhookEvent.signature_verified == filters.signature_verified)
+    if filters.received_from is not None:
+        stmt = stmt.where(WebhookEvent.received_at >= filters.received_from)
+    if filters.received_to is not None:
+        stmt = stmt.where(WebhookEvent.received_at <= filters.received_to)
+    return stmt
+
+
+def list_payment_records(
+    session_factory: sessionmaker[Session],
+    *,
+    filters: PaymentFilterParams,
+    limit: int,
+    offset: int,
+) -> tuple[list[PaymentRecord], int]:
+    """Return a filtered, paginated list of payment records and the total match count."""
+    try:
+        with session_scope(session_factory) as session:
+            base_stmt = _apply_payment_filters(select(PaymentRecord), filters)
+            total = int(
+                session.execute(
+                    select(func.count()).select_from(base_stmt.subquery())
+                ).scalar_one()
+            )
+            order_cols = (
+                (PaymentRecord.created_at.asc(), PaymentRecord.id.asc())
+                if filters.sort_order == "asc"
+                else (PaymentRecord.created_at.desc(), PaymentRecord.id.desc())
+            )
+            rows = list(
+                session.execute(
+                    base_stmt.order_by(*order_cols).limit(limit).offset(offset)
+                ).scalars()
+            )
+            return rows, total
+    except SQLAlchemyError as exc:
+        logger.error("Database error while listing payment records: %s", type(exc).__name__)
+        raise DatabasePersistenceError("Unable to retrieve payment records.") from exc
+
+
+def get_payment_record_by_id(
+    session_factory: sessionmaker[Session],
+    payment_id: str,
+) -> PaymentRecord | None:
+    """Fetch a single payment record by its primary key ID."""
+    try:
+        with session_scope(session_factory) as session:
+            return session.execute(
+                select(PaymentRecord).where(PaymentRecord.id == payment_id)
+            ).scalar_one_or_none()
+    except SQLAlchemyError as exc:
+        logger.error("Database error while reading payment record: %s", type(exc).__name__)
+        raise DatabasePersistenceError("Unable to retrieve payment record.") from exc
+
+
+def list_webhook_events(
+    session_factory: sessionmaker[Session],
+    *,
+    filters: WebhookEventFilterParams,
+    limit: int,
+    offset: int,
+) -> tuple[list[WebhookEvent], int]:
+    """Return a filtered, paginated list of webhook events with eager idempotency info."""
+    try:
+        with session_scope(session_factory) as session:
+            filtered_stmt = _apply_webhook_event_filters(select(WebhookEvent), filters)
+            total = int(
+                session.execute(
+                    select(func.count()).select_from(filtered_stmt.subquery())
+                ).scalar_one()
+            )
+            order_cols = (
+                (WebhookEvent.received_at.asc(), WebhookEvent.id.asc())
+                if filters.sort_order == "asc"
+                else (WebhookEvent.received_at.desc(), WebhookEvent.id.desc())
+            )
+            rows = list(
+                session.execute(
+                    filtered_stmt.options(selectinload(WebhookEvent.idempotency_entry))
+                    .order_by(*order_cols)
+                    .limit(limit)
+                    .offset(offset)
+                ).scalars()
+            )
+            return rows, total
+    except SQLAlchemyError as exc:
+        logger.error("Database error while listing webhook events: %s", type(exc).__name__)
+        raise DatabasePersistenceError("Unable to retrieve webhook events.") from exc
+
+
+def get_webhook_event_by_id(
+    session_factory: sessionmaker[Session],
+    event_id: str,
+) -> WebhookEvent | None:
+    """Fetch a single webhook event by its primary key ID with idempotency summary."""
+    try:
+        with session_scope(session_factory) as session:
+            return session.execute(
+                select(WebhookEvent)
+                .options(selectinload(WebhookEvent.idempotency_entry))
+                .where(WebhookEvent.id == event_id)
+            ).scalar_one_or_none()
+    except SQLAlchemyError as exc:
+        logger.error("Database error while reading webhook event: %s", type(exc).__name__)
+        raise DatabasePersistenceError("Unable to retrieve webhook event.") from exc

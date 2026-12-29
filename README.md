@@ -2,8 +2,8 @@
 
 FinTech webhook service foundation for a micro-lending startup serving small shop owners in India. Designed to verify payment-gateway signatures and process webhook events exactly once under retries and out-of-order delivery.
 
-> **Current status:** Day 3 of 5 complete — Idempotency Ledger, Atomic Duplicate Replay & Payload Mismatch Protection (`POST /api/v1/webhooks/payments`).
-> Payment state transitions, out-of-order reconciliation, retry workers, and dead-letter handling are intentionally deferred to Days 4–5.
+> **Current status:** Day 4 of 5 complete — Operational REST API, Bearer Authentication & Scoped Authorization, Pagination, Filtering, Error Handling, and OpenAPI Documentation.
+> Final integration QA & submission are deferred to Day 5.
 
 ## Stack
 
@@ -27,28 +27,33 @@ FinTech webhook service foundation for a micro-lending startup serving small sho
 │   ├── api/
 │   │   ├── errors.py        # Uniform ErrorResponse envelope & handlers
 │   │   └── v1/
-│   │       └── webhooks.py  # POST /api/v1/webhooks/payments ingestion route
+│   │       ├── payments.py        # GET /api/v1/payments* REST endpoints
+│   │       ├── webhook_events.py  # GET /api/v1/webhooks/events* REST endpoints
+│   │       └── webhooks.py        # POST /api/v1/webhooks/payments ingestion route
 │   ├── core/
+│   │   ├── auth.py          # Constant-time Bearer auth & RBAC scopes (401/403)
 │   │   ├── config.py        # Safe env-based settings & validation
 │   │   ├── locale.py        # IST timezone, DD/MM/YYYY, exact paise/INR formatting
 │   │   └── security.py      # Constant-time HMAC-SHA256 verification & redaction
 │   ├── db/
 │   │   ├── base.py          # DeclarativeBase + deterministic naming convention
 │   │   ├── models.py        # payment_records, webhook_events, idempotency_ledger
-│   │   ├── repositories.py  # Atomic WebhookEvent + IdempotencyLedger persistence
+│   │   ├── repositories.py  # Atomic writes & filtered/paginated queries
 │   │   ├── session.py       # Engine factory (WAL/FKs) & transaction boundary helpers
 │   │   └── types.py         # UTCDateTime strict timezone-aware column type
 │   ├── schemas/
+│   │   ├── api.py           # REST query filters, pagination, and detail schemas
 │   │   └── webhook.py       # Provider-independent webhook & error schemas
 │   ├── services/
 │   │   └── idempotency.py   # Idempotency key derivation, replay & mismatch handling
-│   └── main.py              # FastAPI app factory & OpenAPI integration
+│   └── main.py              # FastAPI app factory, /health, & OpenAPI integration
 ├── tests/
 │   ├── conftest.py
 │   ├── test_config.py
 │   ├── test_database_and_migrations.py
 │   ├── test_idempotency.py
 │   ├── test_locale.py
+│   ├── test_rest_api.py
 │   ├── test_schema_constraints.py
 │   ├── test_security_hmac.py
 │   └── test_webhook_api.py
@@ -57,13 +62,14 @@ FinTech webhook service foundation for a micro-lending startup serving small sho
 ├── pyproject.toml
 ├── DAY_1_COMPLETION_REPORT.md
 ├── DAY_2_COMPLETION_REPORT.md
-└── DAY_3_COMPLETION_REPORT.md
+├── DAY_3_COMPLETION_REPORT.md
+└── DAY_4_COMPLETION_REPORT.md
 ```
 
-## Quick Start (Day 3)
+## Quick Start (Day 4)
 
 ```powershell
-# 1. Copy example env file and set a real random WEBHOOK_SIGNING_SECRET (never commit .env)
+# 1. Copy example env file and set real random secrets (never commit .env)
 Copy-Item .env.example .env
 
 # 2. Apply database migrations (0001 + 0002)
@@ -73,12 +79,24 @@ Copy-Item .env.example .env
 .\.venv\Scripts\alembic.exe downgrade base
 .\.venv\Scripts\alembic.exe upgrade head
 
-# 4. Run full test suite (Day 1, Day 2, and Day 3 tests)
+# 4. Run full test suite (Days 1–4)
 .\.venv\Scripts\python.exe -m pytest
 
 # 5. Start API locally (Swagger UI available at /docs in development)
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
+
+## REST API & Authentication (Day 4)
+
+- **Webhook ingestion (HMAC-SHA256):** `POST /api/v1/webhooks/payments` (`X-Webhook-Signature`)
+- **Public liveness:** `GET /health`
+- **Protected inspection endpoints (`Authorization: Bearer <api_key>`):**
+  - `GET /api/v1/payments` (`payments:read`) — paginated, filterable by `provider`, `status`, `loan_reference`, `merchant_reference`, `provider_payment_id`, `currency`, `created_from`, `created_to`, `sort_order`.
+  - `GET /api/v1/payments/{payment_id}` (`payments:read`) — single payment record by UUID.
+  - `GET /api/v1/payments/{payment_id}/events` (`payments:read`) — paginated webhook events linked to a payment.
+  - `GET /api/v1/webhooks/events` (`webhooks:read`) — paginated, filterable by `provider`, `status`, `event_type`, `provider_payment_id`, `payment_record_id`, `signature_verified`, `received_from`, `received_to`, `sort_order`.
+  - `GET /api/v1/webhooks/events/{event_id}` (`webhooks:read`) — single webhook event + idempotency ledger summary (raw payloads omitted).
+- **Scopes & Errors:** `API_ACCESS_KEY` grants `payments:read` + `webhooks:read`; `API_WEBHOOK_READONLY_KEY` grants `webhooks:read` only (`403 Forbidden` on `/api/v1/payments*`). Missing/invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Bearer`. All errors return the standard `ErrorResponse` JSON structure.
 
 ## Webhook Signature Contract (Day 2)
 

@@ -8,7 +8,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
-from app.core.locale import DEFAULT_CURRENCY, ensure_utc, format_datetime_ist, format_inr, from_minor_units
+from app.core.locale import (
+    DEFAULT_CURRENCY,
+    ensure_utc,
+    format_currency_minor,
+    format_datetime_ist,
+)
 from app.db.models import WebhookEvent
 
 _PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,49}$")
@@ -142,11 +147,6 @@ class WebhookEventSummary(BaseModel):
     def from_model(cls, model: WebhookEvent) -> WebhookEventSummary:
         assert model.provider_payment_id is not None
         assert model.amount_minor is not None
-        formatted_amount = (
-            format_inr(model.amount_minor)
-            if model.currency == DEFAULT_CURRENCY
-            else f"{model.currency} {from_minor_units(model.amount_minor)}"
-        )
         return cls(
             id=model.id,
             provider=model.provider,
@@ -155,7 +155,7 @@ class WebhookEventSummary(BaseModel):
             event_type=model.event_type,
             amount_minor=model.amount_minor,
             currency=model.currency,
-            amount_formatted=formatted_amount,
+            amount_formatted=format_currency_minor(model.amount_minor, model.currency),
             status=model.status,
             signature_verified=model.signature_verified,
             provider_event_at_utc=model.provider_event_at,

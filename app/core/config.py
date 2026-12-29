@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import hmac
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -87,6 +88,10 @@ class Settings(BaseSettings):
     WEBHOOK_SIGNING_SECRET: SecretStr | None = None
     WEBHOOK_MAX_BODY_BYTES: int = Field(default=1_048_576, ge=1024, le=10_485_760)
 
+    # REST API Bearer keys (no hardcoded secrets; fail closed if unconfigured when endpoints are called)
+    API_ACCESS_KEY: SecretStr | None = None
+    API_WEBHOOK_READONLY_KEY: SecretStr | None = None
+
     # Processing & idempotency parameters
     WEBHOOK_MAX_RETRIES: int = Field(default=5, ge=1, le=20)
     WEBHOOK_LOCK_TIMEOUT_SECONDS: int = Field(default=60, ge=5, le=3600)
@@ -121,7 +126,7 @@ class Settings(BaseSettings):
             )
         return stripped
 
-    @field_validator("WEBHOOK_SIGNING_SECRET", mode="before")
+    @field_validator("WEBHOOK_SIGNING_SECRET", "API_ACCESS_KEY", "API_WEBHOOK_READONLY_KEY", mode="before")
     @classmethod
     def _normalize_empty_secret(cls, value: object) -> object:
         if isinstance(value, str) and not value.strip():
@@ -177,28 +182,64 @@ class Settings(BaseSettings):
                 f"SQLite is not allowed when APP_ENV is {self.APP_ENV!r}; configure PostgreSQL."
             )
 
-        # Validate WEBHOOK_SIGNING_SECRET without leaking its value.
+        # Validate secrets without leaking their values.
         if self.WEBHOOK_SIGNING_SECRET is None:
             if is_deployed:
                 raise ValueError(
                     f"WEBHOOK_SIGNING_SECRET is required when APP_ENV is {self.APP_ENV!r}."
                 )
         else:
-            raw_secret = self.WEBHOOK_SIGNING_SECRET.get_secret_value()
-            min_len = 32 if is_deployed else 16
-            if len(raw_secret) < min_len:
-                raise ValueError(
-                    f"WEBHOOK_SIGNING_SECRET must be at least {min_len} characters "
-                    f"for APP_ENV={self.APP_ENV!r}."
-                )
-            lowered = raw_secret.lower()
-            if any(marker == lowered or marker in lowered for marker in _PLACEHOLDER_SECRET_MARKERS):
-                # Reject obvious weak/placeholder values regardless of environment.
-                raise ValueError(
-                    "WEBHOOK_SIGNING_SECRET appears to contain a weak or placeholder value."
+            self._validate_secret_strength(
+                "WEBHOOK_SIGNING_SECRET",
+                self.WEBHOOK_SIGNING_SECRET,
+                is_deployed=is_deployed,
+            )
+
+        for field_name, secret_val in (
+            ("API_ACCESS_KEY", self.API_ACCESS_KEY),
+            ("API_WEBHOOK_READONLY_KEY", self.API_WEBHOOK_READONLY_KEY),
+        ):
+            if secret_val is not None:
+                self._validate_secret_strength(
+                    field_name,
+                    secret_val,
+                    is_deployed=is_deployed,
                 )
 
+        if (
+            self.API_ACCESS_KEY is not None
+            and self.API_WEBHOOK_READONLY_KEY is not None
+            and hmac.compare_digest(
+                self.API_ACCESS_KEY.get_secret_value().encode("utf-8"),
+                self.API_WEBHOOK_READONLY_KEY.get_secret_value().encode("utf-8"),
+            )
+        ):
+            raise ValueError(
+                "API_ACCESS_KEY and API_WEBHOOK_READONLY_KEY must be distinct values."
+            )
+
         return self
+
+    def _validate_secret_strength(
+        self,
+        field_name: str,
+        secret_value: SecretStr,
+        *,
+        is_deployed: bool,
+    ) -> None:
+        raw_secret = secret_value.get_secret_value()
+        min_len = 32 if is_deployed else 16
+        if len(raw_secret) < min_len:
+            raise ValueError(
+                f"{field_name} must be at least {min_len} characters "
+                f"for APP_ENV={self.APP_ENV!r}."
+            )
+        lowered = raw_secret.lower()
+        if any(marker == lowered or marker in lowered for marker in _PLACEHOLDER_SECRET_MARKERS):
+            # Reject obvious weak/placeholder values regardless of environment.
+            raise ValueError(
+                f"{field_name} appears to contain a weak or placeholder value."
+            )
 
     @property
     def is_sqlite(self) -> bool:
