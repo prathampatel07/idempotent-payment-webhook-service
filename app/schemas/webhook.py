@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from datetime import datetime
 from typing import Any, Literal
 
@@ -15,9 +14,7 @@ from app.core.locale import (
     format_datetime_ist,
 )
 from app.db.models import WebhookEvent
-
-_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,49}$")
-_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+from app.schemas.common import normalize_provider, validate_currency_code
 
 
 class ErrorDetail(BaseModel):
@@ -105,20 +102,12 @@ class PaymentWebhookPayload(BaseModel):
     @field_validator("provider")
     @classmethod
     def _validate_provider(cls, value: str) -> str:
-        normalized = value.lower()
-        if not _PROVIDER_RE.match(normalized):
-            raise ValueError(
-                "provider must start with an alphanumeric character and contain only "
-                "lowercase letters, digits, '.', '_', or '-'."
-            )
-        return normalized
+        return normalize_provider(value)
 
     @field_validator("currency")
     @classmethod
     def _validate_currency(cls, value: str) -> str:
-        if not _CURRENCY_RE.match(value):
-            raise ValueError("currency must be a 3-letter uppercase ISO 4217 code (e.g., INR).")
-        return value
+        return validate_currency_code(value)
 
     @field_validator("occurred_at")
     @classmethod

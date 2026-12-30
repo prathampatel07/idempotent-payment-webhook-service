@@ -122,7 +122,12 @@ def _resolve_existing_ledger(
         )
 
     if (
-        existing.status == IdempotencyStatus.COMPLETED.value
+        existing.status
+        in {
+            IdempotencyStatus.COMPLETED.value,
+            IdempotencyStatus.FAILED_RETRYABLE.value,
+            IdempotencyStatus.FAILED_PERMANENT.value,
+        }
         and existing.response_status_code is not None
         and existing.response_body is not None
     ):

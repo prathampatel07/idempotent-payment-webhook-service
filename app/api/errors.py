@@ -45,12 +45,38 @@ def sanitize_validation_errors(exc: ValidationError | RequestValidationError) ->
         loc = [str(part) for part in err.get("loc", ())]
         sanitized.append(
             {
-                "field": ".".join(loc) if loc else "body",
+                "field": ".".join(loc) if loc else "request",
                 "message": str(err.get("msg", "Invalid value.")),
                 "type": str(err.get("type", "validation_error")),
             }
         )
     return sanitized
+
+
+def auth_error_responses(required_scope: str) -> dict[int | str, dict[str, Any]]:
+    """Return shared OpenAPI error documentation for Bearer-protected endpoints."""
+    return {
+        status.HTTP_401_UNAUTHORIZED: {
+            "model": ErrorResponse,
+            "description": "Missing, malformed, or invalid Bearer API credentials.",
+        },
+        status.HTTP_403_FORBIDDEN: {
+            "model": ErrorResponse,
+            "description": f"Authenticated caller lacks the required `{required_scope}` scope.",
+        },
+        status.HTTP_422_UNPROCESSABLE_ENTITY: {
+            "model": ErrorResponse,
+            "description": "Invalid path identifier, filter value, or pagination parameter.",
+        },
+        status.HTTP_500_INTERNAL_SERVER_ERROR: {
+            "model": ErrorResponse,
+            "description": "API authentication misconfiguration or unexpected server error.",
+        },
+        status.HTTP_503_SERVICE_UNAVAILABLE: {
+            "model": ErrorResponse,
+            "description": "Temporary database retrieval failure.",
+        },
+    }
 
 
 def build_error_json_response(

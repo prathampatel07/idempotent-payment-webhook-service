@@ -1,19 +1,59 @@
 # Idempotent Payment Webhook Service
 
-FinTech webhook service foundation for a micro-lending startup serving small shop owners in India. Designed to verify payment-gateway signatures and process webhook events exactly once under retries and out-of-order delivery.
+Production-oriented FastAPI backend for a micro-lending startup serving small shop owners in India. It authenticates incoming payment-gateway webhooks via constant-time HMAC-SHA256 verification, prevents duplicate processing under retries and concurrent deliveries through a database-enforced idempotency ledger, reconciles payment states safely against out-of-order deliveries and transient failures, and exposes scoped Bearer-authenticated REST APIs with India locale (`INR` / `₹`, `Asia/Kolkata` IST) formatting.
 
-> **Current status:** Day 4 of 5 complete — Operational REST API, Bearer Authentication & Scoped Authorization, Pagination, Filtering, Error Handling, and OpenAPI Documentation.
-> Final integration QA & submission are deferred to Day 5.
+> **Project status:** Days 1–4 implemented and Day 5 Part A (integration review, transactional payment event processing, end-to-end & concurrency tests, security review, and README updates) complete. Final Day 5 Part B audit & handoff remain reserved for the next session.
 
-## Stack
+---
 
-- **Runtime:** Python 3.12+ (developed on Python 3.13.6)
-- **Framework (Days 2–5):** FastAPI + Pydantic v2
-- **Database & Migrations:** SQLAlchemy 2.0 + Alembic (PostgreSQL-ready for production; SQLite 3.x supported for local dev and testing with `PRAGMA foreign_keys=ON`)
-- **Configuration:** `pydantic-settings` with `SecretStr` and environment-aware safety validation
-- **Testing:** `pytest`
+## Technology Stack
 
-## Project Structure
+- **Runtime:** Python 3.12+ (developed and verified on Python 3.13.6)
+- **Web Framework:** FastAPI 0.115 + Pydantic v2
+- **Configuration:** `pydantic-settings` + `python-dotenv` (`SecretStr`, environment-aware safety checks)
+- **ORM & Migrations:** SQLAlchemy 2.1 + Alembic 1.20
+- **Databases:** PostgreSQL-compatible architecture (`postgresql+psycopg://...` required in `staging`/`production`); SQLite `3.50.4` (WAL mode + `PRAGMA foreign_keys=ON`) for local development and testing
+- **Testing:** `pytest` + FastAPI `TestClient` (`httpx`)
+
+---
+
+## Architecture Overview
+
+```text
+Payment Gateway
+   │  POST /api/v1/webhooks/payments
+   │  Header: X-Webhook-Signature: sha256=<64-hex>
+   ▼
+[app/core/security.py] ── Constant-time HMAC-SHA256 check on exact raw bytes
+   │                      (rejects 401 before JSON parsing or DB access)
+   ▼
+[app/services/idempotency.py] ── Atomic TX: INSERT webhook_events + idempotency_ledger
+   │   ├── First delivery ──► 202 Accepted (X-Idempotency-Replayed: false)
+   │   ├── Identical retry ─► Replay stored 202 Accepted (X-Idempotency-Replayed: true)
+   │   └── Hash mismatch ───► 409 Conflict (idempotency_payload_mismatch)
+   ▼
+[app/services/payment_processor.py] ── Transactional event reconciliation
+   │   ├── Advance PaymentRecord (optimistic version lock + SAVEPOINT race guard)
+   │   ├── Out-of-order / regression ──► webhook_events.status = ignored_out_of_order
+   │   ├── Transient failure ──────────► exponential backoff retry (status = failed)
+   │   └── Exhausted / unsupported ────► dead_letter + failed_permanent
+   ▼
+[app/api/v1/{payments,webhook_events}.py] ── Bearer-authenticated REST inspection
+```
+
+### Database Dependency Graph
+
+```text
+payment_records  <──  webhook_events  <──  idempotency_ledger
+```
+
+- `payment_records`: Canonical payment state projection (`provider`, `provider_payment_id` unique pair, integer `amount_minor` paise, `current_status`, `last_event_occurred_at`, `last_event_sequence`, optimistic `version`).
+- `webhook_events`: Immutable raw-payload & SHA-256 audit trail, signature status, retry metadata (`processing_attempts`, `max_attempts`, `next_retry_at`, `last_error_code`), and unique `(provider, provider_event_id)` constraint.
+- `idempotency_ledger`: 1:1 database-enforced reservation and outcome store (`idempotency_key` unique `<provider>:<event_id>`, `request_hash`, `response_status_code`, `response_body`).
+
+---
+
+## Project Folder Structure
 
 ```text
 .
@@ -25,32 +65,35 @@ FinTech webhook service foundation for a micro-lending startup serving small sho
 │       └── 0002_add_idempotency_response_body.py
 ├── app/
 │   ├── api/
-│   │   ├── errors.py        # Uniform ErrorResponse envelope & handlers
+│   │   ├── errors.py                 # Consistent ErrorResponse envelope & handlers
 │   │   └── v1/
-│   │       ├── payments.py        # GET /api/v1/payments* REST endpoints
-│   │       ├── webhook_events.py  # GET /api/v1/webhooks/events* REST endpoints
-│   │       └── webhooks.py        # POST /api/v1/webhooks/payments ingestion route
+│   │       ├── payments.py           # GET /api/v1/payments* REST endpoints
+│   │       ├── webhook_events.py     # GET /api/v1/webhooks/events* REST endpoints
+│   │       └── webhooks.py           # POST /api/v1/webhooks/payments ingestion route
 │   ├── core/
-│   │   ├── auth.py          # Constant-time Bearer auth & RBAC scopes (401/403)
-│   │   ├── config.py        # Safe env-based settings & validation
-│   │   ├── locale.py        # IST timezone, DD/MM/YYYY, exact paise/INR formatting
-│   │   └── security.py      # Constant-time HMAC-SHA256 verification & redaction
+│   │   ├── auth.py                   # Constant-time Bearer auth & RBAC scopes (401/403)
+│   │   ├── config.py                 # Validated env settings & secret safeguards
+│   │   ├── locale.py                 # Asia/Kolkata IST, DD/MM/YYYY, exact paise/INR formatting
+│   │   └── security.py               # Constant-time HMAC-SHA256 verification & redaction
 │   ├── db/
-│   │   ├── base.py          # DeclarativeBase + deterministic naming convention
-│   │   ├── models.py        # payment_records, webhook_events, idempotency_ledger
-│   │   ├── repositories.py  # Atomic writes & filtered/paginated queries
-│   │   ├── session.py       # Engine factory (WAL/FKs) & transaction boundary helpers
-│   │   └── types.py         # UTCDateTime strict timezone-aware column type
+│   │   ├── base.py                   # DeclarativeBase + deterministic constraint naming
+│   │   ├── models.py                 # PaymentRecord, WebhookEvent, IdempotencyLedger
+│   │   ├── repositories.py           # Atomic writes & paginated/filtered queries
+│   │   ├── session.py                # Engine factory (SQLite WAL/FKs, PG pool) & session_scope
+│   │   └── types.py                  # UTCDateTime strict timezone-aware column type
 │   ├── schemas/
-│   │   ├── api.py           # REST query filters, pagination, and detail schemas
-│   │   └── webhook.py       # Provider-independent webhook & error schemas
+│   │   ├── api.py                    # REST pagination, filter, and detail schemas
+│   │   ├── common.py                 # Shared provider & currency validators
+│   │   └── webhook.py                # Webhook payload, ingestion response, and error schemas
 │   ├── services/
-│   │   └── idempotency.py   # Idempotency key derivation, replay & mismatch handling
-│   └── main.py              # FastAPI app factory, /health, & OpenAPI integration
+│   │   ├── idempotency.py            # Idempotency reservation, replay & mismatch detection
+│   │   └── payment_processor.py      # Out-of-order guard, optimistic locking & retry processor
+│   └── main.py                       # FastAPI app factory, security headers, /health & OpenAPI
 ├── tests/
 │   ├── conftest.py
 │   ├── test_config.py
 │   ├── test_database_and_migrations.py
+│   ├── test_e2e_integration.py
 │   ├── test_idempotency.py
 │   ├── test_locale.py
 │   ├── test_rest_api.py
@@ -66,121 +109,149 @@ FinTech webhook service foundation for a micro-lending startup serving small sho
 └── DAY_4_COMPLETION_REPORT.md
 ```
 
-## Quick Start (Day 4)
+---
+
+## Installation
 
 ```powershell
-# 1. Copy example env file and set real random secrets (never commit .env)
-Copy-Item .env.example .env
+# 1. Create and activate a virtual environment (Python 3.12+)
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
 
-# 2. Apply database migrations (0001 + 0002)
+# 2. Install runtime and development dependencies
+pip install -e ".[dev]"
+
+# Optional: install PostgreSQL driver when deploying or testing against PostgreSQL
+pip install -e ".[postgres]"
+```
+
+---
+
+## Environment Variable Configuration
+
+Copy `.env.example` to `.env` (`.env` is gitignored — never commit real secrets) and generate strong random secrets (`python -c "import secrets; print(secrets.token_urlsafe(32))"`):
+
+| Variable | Default (Dev) | Purpose & Validation Rules |
+|---|---|---|
+| `APP_NAME` | `Idempotent Payment Webhook Service` | Non-empty service display name |
+| `APP_ENV` | `development` | `development`, `testing`, `staging`, or `production` (`DEBUG=true` forbidden in `production`) |
+| `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` |
+| `DATABASE_URL` | `sqlite:///./data/webhook_service.db` | Required in `staging`/`production`; SQLite is forbidden in `staging`/`production` |
+| `WEBHOOK_SIGNING_SECRET` | `None` | HMAC-SHA256 key (`>= 16` chars dev, `>= 32` chars staging/prod); placeholders rejected; fails closed (`500`) if unset |
+| `WEBHOOK_MAX_BODY_BYTES` | `1048576` | Raw request body cap (`1024`–`10485760` bytes) |
+| `API_ACCESS_KEY` | `None` | Bearer key granting `payments:read` + `webhooks:read` (`>= 16`/`32` chars, placeholders rejected) |
+| `API_WEBHOOK_READONLY_KEY` | `None` | Optional Bearer key granting `webhooks:read` only (`403` on `/api/v1/payments*`; must differ from `API_ACCESS_KEY`) |
+| `WEBHOOK_MAX_RETRIES` | `5` | Maximum processing attempts before transitioning to `dead_letter` (`1`–`20`) |
+| `WEBHOOK_LOCK_TIMEOUT_SECONDS` | `60` | Lock timeout configuration (`5`–`3600`) |
+| `IDEMPOTENCY_RETENTION_DAYS` | `90` | Expiration window recorded on `idempotency_ledger.expires_at` (`1`–`3650`) |
+| `DEFAULT_CURRENCY` | `INR` | Enforced India currency (`INR`) |
+| `DEFAULT_TIMEZONE` | `Asia/Kolkata` | Enforced presentation timezone (`Asia/Kolkata`) |
+| `DATE_FORMAT` | `%d/%m/%Y` | Enforced Indian presentation date format (`DD/MM/YYYY`) |
+
+---
+
+## Database Setup & Migrations
+
+```powershell
+# Inspect current revision and history
+.\.venv\Scripts\alembic.exe current
+.\.venv\Scripts\alembic.exe history --verbose
+
+# Apply all migrations to head (0001_initial_webhook_schema -> 0002_add_idempotency_response_body)
 .\.venv\Scripts\alembic.exe upgrade head
 
-# 3. Verify rollback & re-apply
+# Verify clean rollback (on empty/dev DBs only)
 .\.venv\Scripts\alembic.exe downgrade base
 .\.venv\Scripts\alembic.exe upgrade head
+```
 
-# 4. Run full test suite (Days 1–4)
-.\.venv\Scripts\python.exe -m pytest
+---
 
-# 5. Start API locally (Swagger UI available at /docs in development)
+## Running the FastAPI Application
+
+```powershell
 .\.venv\Scripts\python.exe -m uvicorn app.main:app --reload
 ```
 
-## REST API & Authentication (Day 4)
+- **Swagger UI (dev/testing only):** `http://127.0.0.1:8000/docs` (disabled in `staging` and `production`)
+- **OpenAPI JSON (dev/testing only):** `http://127.0.0.1:8000/openapi.json`
+- **Health probe:** `GET http://127.0.0.1:8000/health`
 
-- **Webhook ingestion (HMAC-SHA256):** `POST /api/v1/webhooks/payments` (`X-Webhook-Signature`)
-- **Public liveness:** `GET /health`
-- **Protected inspection endpoints (`Authorization: Bearer <api_key>`):**
-  - `GET /api/v1/payments` (`payments:read`) — paginated, filterable by `provider`, `status`, `loan_reference`, `merchant_reference`, `provider_payment_id`, `currency`, `created_from`, `created_to`, `sort_order`.
-  - `GET /api/v1/payments/{payment_id}` (`payments:read`) — single payment record by UUID.
-  - `GET /api/v1/payments/{payment_id}/events` (`payments:read`) — paginated webhook events linked to a payment.
-  - `GET /api/v1/webhooks/events` (`webhooks:read`) — paginated, filterable by `provider`, `status`, `event_type`, `provider_payment_id`, `payment_record_id`, `signature_verified`, `received_from`, `received_to`, `sort_order`.
-  - `GET /api/v1/webhooks/events/{event_id}` (`webhooks:read`) — single webhook event + idempotency ledger summary (raw payloads omitted).
-- **Scopes & Errors:** `API_ACCESS_KEY` grants `payments:read` + `webhooks:read`; `API_WEBHOOK_READONLY_KEY` grants `webhooks:read` only (`403 Forbidden` on `/api/v1/payments*`). Missing/invalid credentials return `401 Unauthorized` with `WWW-Authenticate: Bearer`. All errors return the standard `ErrorResponse` JSON structure.
+> Note: Payment event reconciliation (`process_webhook_event` and `process_pending_webhook_events` in `app/services/payment_processor.py`) is implemented as a standalone transactional service layer ready for scheduled/worker invocation rather than spawning an implicit background daemon thread inside the web server.
 
-## Webhook Signature Contract (Day 2)
+---
 
-- **Endpoint:** `POST /api/v1/webhooks/payments`
-- **Header:** `X-Webhook-Signature: sha256=<64-char hex HMAC-SHA256 digest>`
-- **Verification:** Computed over the exact raw HTTP request body bytes using `WEBHOOK_SIGNING_SECRET` and verified with `hmac.compare_digest()` before JSON parsing or database writes.
+## Running Automated Tests
 
-## Idempotency & Duplicate Protection (Day 3)
-
-- **What idempotency means here:** Payment gateways frequently retry webhook deliveries after network timeouts or ambiguous responses. Every authenticated event must be accepted and recorded at most once so downstream loan-repayment processing never double-credits or double-processes a transaction.
-- **Event identity:** Derived deterministically from the normalized provider and provider event ID (`<provider>:<provider_event_id>`, e.g., `razorpay:evt_N9xK2mP7qL4nR8`). Because `provider` allows only `[a-z0-9_.-]` (never `:`), the composite key is collision-free across providers.
-- **Identical duplicates (`202 Accepted` replay):** When the same `(provider, event_id)` arrives with the identical raw SHA-256 payload hash, no new `webhook_events` or `idempotency_ledger` rows are created, existing records remain untouched, and the originally stored `202 Accepted` JSON response is replayed verbatim with `X-Idempotency-Replayed: true`.
-- **Payload mismatch (`409 Conflict`):** When the same `(provider, event_id)` arrives with a different raw payload hash, the mismatch is detected via constant-time comparison (`hmac.compare_digest()`) against `idempotency_ledger.request_hash`, the original records are preserved unchanged, and the API returns `409 Conflict` (`error.code = "idempotency_payload_mismatch"`).
-- **Concurrency & transaction safety:** Both `webhook_events` and `idempotency_ledger` (storing `response_status_code` and `response_body`) are inserted in a single atomic transaction without a racy pre-insert `SELECT`. Database uniqueness constraints (`uq_webhook_events_provider_event_id` and `uq_idempotency_ledger_key`) serialize concurrent writers (PostgreSQL unique-index locking; SQLite WAL mode + `busy_timeout` + direct insert), rolling back colliding transactions cleanly and replaying or rejecting from the committed ledger record.
-
-```mermaid
-sequenceDiagram
-    participant GW as Payment Gateway
-    participant API as FastAPI + HMAC Auth
-    participant SVC as Idempotency Service
-    participant DB as PostgreSQL / SQLite
-
-    GW->>API: POST /api/v1/webhooks/payments + X-Webhook-Signature
-    API->>API: Verify HMAC-SHA256 over exact raw bytes
-    API->>SVC: Validate payload & compute SHA-256 hash
-    SVC->>DB: Atomic TX: INSERT webhook_events + idempotency_ledger
-    alt First delivery (unique key reserved)
-        DB-->>SVC: Committed
-        SVC-->>API: 202 Accepted (X-Idempotency-Replayed: false)
-    else Unique constraint collision (duplicate or concurrent race)
-        DB-->>SVC: IntegrityError -> Rollback (zero orphans)
-        SVC->>DB: Read committed idempotency_ledger row
-        alt SHA-256 request_hash matches
-            SVC-->>API: Replay stored 202 Accepted (X-Idempotency-Replayed: true)
-        else SHA-256 request_hash differs
-            SVC-->>API: 409 Conflict (idempotency_payload_mismatch)
-        end
-    end
+```powershell
+.\.venv\Scripts\python.exe -m pytest
 ```
 
-### Example Responses
+All tests use isolated temporary SQLite databases migrated via Alembic and test-only secrets.
 
-**First delivery (`202 Accepted`, `X-Idempotency-Replayed: false`):**
+---
+
+## API Authentication Instructions
+
+All operational inspection routes under `/api/v1/payments*` and `/api/v1/webhooks/events*` require an HTTP Bearer token:
+
+```http
+Authorization: Bearer <API_ACCESS_KEY or API_WEBHOOK_READONLY_KEY>
+```
+
+- **Missing, non-Bearer, or invalid tokens:** `401 Unauthorized` (`WWW-Authenticate: Bearer`, `error.code` = `missing_credentials`, `invalid_authentication_scheme`, or `invalid_credentials`).
+- **Insufficient scope:** `403 Forbidden` (`error.code = "insufficient_permissions"`), e.g., when `API_WEBHOOK_READONLY_KEY` accesses `/api/v1/payments*`.
+- **Unconfigured server keys:** Fails closed with `500` (`api_auth_configuration_error`).
+
+---
+
+## REST API Endpoints
+
+| Method & Path | Auth | Description |
+|---|---|---|
+| `GET /health` | Public | Operational liveness check (`INR`, `Asia/Kolkata`, UTC & IST timestamps) |
+| `POST /api/v1/webhooks/payments` | `X-Webhook-Signature` | Authenticate, validate, and idempotently ingest payment webhooks (`202` / `409`) |
+| `GET /api/v1/payments` | Bearer (`payments:read`) | Paginated (`limit` 1–100, `offset`), filterable (`provider`, `status`, `loan_reference`, `merchant_reference`, `provider_payment_id`, `currency`, `created_from`, `created_to`, `sort_order`) payment records |
+| `GET /api/v1/payments/{payment_id}` | Bearer (`payments:read`) | Single payment record by UUID (`404 resource_not_found`, `422` on non-UUID) |
+| `GET /api/v1/payments/{payment_id}/events` | Bearer (`payments:read`) | Paginated webhook events linked to a payment record (`404` if payment missing) |
+| `GET /api/v1/webhooks/events` | Bearer (`webhooks:read`) | Paginated, filterable (`provider`, `status`, `event_type`, `provider_payment_id`, `payment_record_id`, `signature_verified`, `received_from`, `received_to`, `sort_order`) webhook events |
+| `GET /api/v1/webhooks/events/{event_id}` | Bearer (`webhooks:read`) | Single webhook event + idempotency summary by UUID (raw payload omitted) |
+
+---
+
+## Webhook Integration Instructions
+
+1. **Compute signature:** Compute HMAC-SHA256 over the exact UTF-8 raw JSON request body bytes using `WEBHOOK_SIGNING_SECRET`, formatted as `X-Webhook-Signature: sha256=<64-char hex digest>`.
+2. **Send `POST /api/v1/webhooks/payments`** with `Content-Type: application/json`:
 
 ```json
 {
-  "status": "accepted",
-  "message": "Webhook authenticated and recorded for processing.",
-  "event": {
-    "id": "550e8400-e29b-41d4-a716-446655440000",
-    "provider": "razorpay",
-    "provider_event_id": "evt_N9xK2mP7qL4nR8",
-    "provider_payment_id": "pay_M8wT1yZ6bC3fH5",
-    "event_type": "payment.captured",
-    "amount_minor": 125050,
-    "currency": "INR",
-    "amount_formatted": "₹1,250.50",
-    "status": "received",
-    "signature_verified": true,
-    "provider_event_at_utc": "2026-12-25T06:45:00Z",
-    "received_at_utc": "2026-12-25T06:45:01Z",
-    "received_at_ist": "25/12/2026 12:15:01 IST"
+  "provider": "razorpay",
+  "event_id": "evt_N9xK2mP7qL4nR8",
+  "event_type": "payment.captured",
+  "payment_id": "pay_M8wT1yZ6bC3fH5",
+  "amount_minor": 125050,
+  "currency": "INR",
+  "occurred_at": "2026-12-30T11:45:00+05:30",
+  "event_sequence": 2,
+  "data": {
+    "loan_reference": "LN-SHOP-001",
+    "merchant_reference": "SHOP-001",
+    "method": "upi"
   }
 }
 ```
 
-**Identical duplicate retry (`202 Accepted`, `X-Idempotency-Replayed: true`):**  
-Returns the exact same JSON body above (including the original `event.id` and timestamps) without creating or modifying database rows.
+3. **Responses:**
+   - **First delivery:** `202 Accepted` (`X-Idempotency-Replayed: false`) with UTC + IST timestamps and formatted INR (`₹1,250.50`).
+   - **Identical retry:** `202 Accepted` (`X-Idempotency-Replayed: true`) replaying the original stored JSON response without duplicating records.
+   - **Payload mismatch for same `(provider, event_id)`:** `409 Conflict` (`error.code = "idempotency_payload_mismatch"`).
+   - **Auth/validation errors:** Uniform `{"error": {"code", "message", "details"}}` (`400`, `401`, `413`, `415`, `422`, `500`, `503`).
 
-**Payload mismatch (`409 Conflict`):**
-
-```json
-{
-  "error": {
-    "code": "idempotency_payload_mismatch",
-    "message": "A webhook event with this provider and event_id has already been received with a different payload.",
-    "details": null
-  }
-}
-```
+---
 
 ## India Locale & Monetary Conventions
 
-- **Currency:** `INR` (`₹`), stored exclusively as integer minor units (paise) or `decimal.Decimal`. Floats are rejected.
-- **Timestamps:** Stored as timezone-aware UTC (`UTCDateTime`); naive datetimes are rejected on write and converted to `Asia/Kolkata` (IST) only at presentation boundaries.
-- **Dates:** Formatted as `DD/MM/YYYY` (`DD/MM/YYYY HH:MM:SS IST` for timestamps).
-- **Number Formatting:** Indian grouping (lakh/crore, e.g., `₹12,34,567.89`).
+- **Currency:** `INR` (`₹`), stored exclusively as integer minor units (paise) or `decimal.Decimal`. Floats and booleans are rejected.
+- **Timestamps:** Stored as timezone-aware UTC (`UTCDateTime`); naive datetimes are rejected on write/filter inputs and converted to `Asia/Kolkata` (IST) for presentation (`DD/MM/YYYY HH:MM:SS IST`).
+- **Number Formatting:** Indian lakh/crore grouping (e.g., `123456789` paise -> `₹12,34,567.89`).

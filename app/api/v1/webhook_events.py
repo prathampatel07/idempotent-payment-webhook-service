@@ -8,7 +8,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Path, Query, Request, status
 
-from app.api.errors import WebhookAPIError
+from app.api.errors import WebhookAPIError, auth_error_responses
 from app.api.v1.payments import get_pagination_params
 from app.core.auth import ApiPrincipal, ApiScope, require_scopes
 from app.db.models import WebhookEventStatus
@@ -24,28 +24,7 @@ from app.schemas.webhook import ErrorResponse
 
 router = APIRouter(prefix="/webhooks/events", tags=["Webhook Events"])
 
-_AUTH_RESPONSES = {
-    status.HTTP_401_UNAUTHORIZED: {
-        "model": ErrorResponse,
-        "description": "Missing, malformed, or invalid Bearer API credentials.",
-    },
-    status.HTTP_403_FORBIDDEN: {
-        "model": ErrorResponse,
-        "description": "Authenticated caller lacks the required `webhooks:read` scope.",
-    },
-    status.HTTP_422_UNPROCESSABLE_ENTITY: {
-        "model": ErrorResponse,
-        "description": "Invalid path identifier, filter value, or pagination parameter.",
-    },
-    status.HTTP_500_INTERNAL_SERVER_ERROR: {
-        "model": ErrorResponse,
-        "description": "API authentication misconfiguration or unexpected server error.",
-    },
-    status.HTTP_503_SERVICE_UNAVAILABLE: {
-        "model": ErrorResponse,
-        "description": "Temporary database retrieval failure.",
-    },
-}
+_AUTH_RESPONSES = auth_error_responses(ApiScope.WEBHOOKS_READ.value)
 
 
 def get_webhook_event_filter_params(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
@@ -16,23 +15,15 @@ from app.core.locale import (
     format_optional_datetime_ist,
 )
 from app.db.models import IdempotencyLedger, PaymentRecord, PaymentStatus, WebhookEvent, WebhookEventStatus
-
-_PROVIDER_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,49}$")
-_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+from app.schemas.common import normalize_provider, validate_currency_code
 
 
 def _validate_optional_provider(value: str | None) -> str | None:
     if value is None:
         return None
-    normalized = value.strip().lower()
-    if not normalized:
+    if not value.strip():
         raise ValueError("provider filter must not be blank.")
-    if not _PROVIDER_RE.match(normalized):
-        raise ValueError(
-            "provider must start with an alphanumeric character and contain only "
-            "lowercase letters, digits, '.', '_', or '-'."
-        )
-    return normalized
+    return normalize_provider(value)
 
 
 def _validate_optional_non_empty(value: str | None, field_name: str) -> str | None:
@@ -82,11 +73,7 @@ class PaymentFilterParams(BaseModel):
     @field_validator("currency")
     @classmethod
     def _validate_currency(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        if not _CURRENCY_RE.match(value):
-            raise ValueError("currency must be a 3-letter uppercase ISO 4217 code (e.g., INR).")
-        return value
+        return validate_currency_code(value) if value is not None else None
 
     @field_validator("created_from", "created_to")
     @classmethod
